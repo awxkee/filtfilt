@@ -29,58 +29,44 @@
 use crate::filtfilt_error::FiltfiltError;
 use crate::mla::fmla;
 use crate::pad::FilterPadding;
+use crate::plan::SosFiltFilt;
 use crate::traits::{FilterSample, Filtering};
-use num_traits::AsPrimitive;
 
-/// Compute the initial conditions for [`lfilter_with_zi`] that correspond to
-/// the steady state of the step response.
-///
-/// The returned vector `zi` has length `max(b.len(), a.len()) - 1`.  When the
-/// filter order is zero (both `b` and `a` have length 1) there are no delay
-/// elements and an empty vector is returned.
-///
-/// # Steady-state meaning
-///
-/// `zi` satisfies `(I - A) * zi = B` where
-///
-/// ```text
-/// A = companion(a).T          (the state-transition matrix)
-/// B = b[1:] - a[1:] * b[0]   (the input vector, after normalising a[0] = 1)
-pub(crate) fn lfilter_zi_impl<T: FilterSample>(b: &[T], a: &[T]) -> Result<Vec<T>, FiltfiltError>
-where
-    f64: AsPrimitive<T>,
-{
+/// Checks `b` and `a` and returns them divided by `a[0]`, both zero-padded to the same
+/// length `max(b.len(), a.len())`.
+fn normalize<T: FilterSample>(b: &[T], a: &[T]) -> Result<(Vec<f64>, Vec<f64>), FiltfiltError> {
     if b.is_empty() {
         return Err(FiltfiltError::EmptyNumerator);
     }
     if a.is_empty() {
         return Err(FiltfiltError::EmptyDenominator);
     }
-    if a[0] == T::zero() || !a[0].is_finite() {
+    let a0 = a[0].to_f64();
+    if a0 == 0.0 || !a0.is_finite() {
         return Err(FiltfiltError::DenominatorLeadingZero);
     }
-    if !b.iter().chain(a.iter()).all(|v| v.is_finite()) {
+    let n = b.len().max(a.len());
+    let mut b_full = vec![0.0f64; n];
+    let mut a_full = vec![0.0f64; n];
+    // Dividing (not multiplying by 1 / a0) keeps `a[0]` exactly 1 and does not overflow
+    // early for a tiny `a0`; what still overflows is reported below.
+    for (dst, &v) in b_full.iter_mut().zip(b.iter()) {
+        *dst = v.to_f64() / a0;
+    }
+    for (dst, &v) in a_full.iter_mut().zip(a.iter()) {
+        *dst = v.to_f64() / a0;
+    }
+    let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
+    let finite_in = |v: &[T]| v.iter().all(|v| v.to_f64().is_finite());
+    if !finite_in(b) || !finite_in(a) || !finite(&b_full) || !finite(&a_full) {
         return Err(FiltfiltError::NonFiniteCoefficients);
     }
+    Ok((b_full, a_full))
+}
 
-    // ... compute denom ...
-
-    let n = b.len().max(a.len());
-
-    // Normalise so a[0] == 1
-    let a0 = a[0];
-    let rcp_a0 = T::one() / a0;
-
-    let mut b_pad = vec![T::zero(); n];
-    let mut a_pad = vec![T::zero(); n];
-    for (dst, &v) in b_pad.iter_mut().zip(b.iter()) {
-        *dst = v * rcp_a0;
-    }
-    for (dst, &v) in a_pad.iter_mut().zip(a.iter()) {
-        *dst = v * rcp_a0;
-    }
-
-    let m = n - 1;
+/// `lfilter_zi` for coefficients already normalized and padded by [`normalize`].
+fn zi_normalized(b: &[f64], a: &[f64]) -> Result<Vec<f64>, FiltfiltError> {
+    let m = b.len() - 1;
     if m == 0 {
         return Ok(vec![]);
     }
@@ -92,43 +78,60 @@ where
     // This is the explicit solution to (I - companion(a).T) * zi = B
     // from scipy's lfilter_zi, avoiding a full matrix solve.
 
-    let b0 = b_pad[0];
-    let b_sum: T = b_pad[1..].iter().sum::<T>();
-    let a_tail_sum: T = a_pad[1..].iter().sum::<T>();
+    let b0 = b[0];
+    let b_sum: f64 = b[1..].iter().sum();
+    let a_tail_sum: f64 = a[1..].iter().sum();
 
     // B.sum() = sum(b[1:]) - b[0] * sum(a[1:])
     let b_rhs_sum = fmla(-b0, a_tail_sum, b_sum);
     // IminusA[:,0].sum() = 1 + sum(a[1:])
-    let denom = T::one() + a_tail_sum;
+    let denom = 1.0 + a_tail_sum;
 
     // denom = 1 + sum(a[1:]) == 0 means a pole sits exactly at z=1.
     // zi[0] would be NaN or inf — catch it before the divide.
-    if denom == T::zero() {
+    if denom == 0.0 {
         return Err(FiltfiltError::UnstableAtDc);
     }
 
-    let mut zi = vec![T::zero(); m];
+    let mut zi = vec![0.0f64; m];
     let z0 = b_rhs_sum / denom;
     zi[0] = z0;
 
-    let mut asum = T::one();
-    let mut csum = T::zero();
+    let mut asum = 1.0f64;
+    let mut csum = 0.0f64;
 
-    for ((&a_pad, &b_pad), zi) in a_pad[1..]
-        .iter()
-        .zip(b_pad[1..].iter())
-        .zip(zi[1..].iter_mut())
-    {
-        asum += a_pad;
-        csum = fmla(-a_pad, b0, csum + b_pad);
+    for ((&a, &b), zi) in a[1..].iter().zip(b[1..].iter()).zip(zi[1..].iter_mut()) {
+        asum += a;
+        csum = fmla(-a, b0, csum + b);
         *zi = fmla(asum, z0, -csum);
+    }
+
+    // Finite coefficients can still be too large to add up.
+    if !zi.iter().all(|v| v.is_finite()) {
+        return Err(FiltfiltError::NonFiniteCoefficients);
     }
 
     Ok(zi)
 }
 
+pub(crate) fn lfilter_zi_f64(b: &[f64], a: &[f64]) -> Result<Vec<f64>, FiltfiltError> {
+    let (b, a) = normalize(b, a)?;
+    zi_normalized(&b, &a)
+}
+
+/// Steady-state initial conditions for a unit step; see [`lfilter_zi`](crate::lfilter_zi).
+pub(crate) fn lfilter_zi_impl<T: FilterSample>(b: &[T], a: &[T]) -> Result<Vec<T>, FiltfiltError> {
+    let (b, a) = normalize(b, a)?;
+    Ok(T::from_f64_vec(zi_normalized(&b, &a)?))
+}
+
+/// Output of a single-direction filter pass.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LFilterState<T> {
+    /// Filtered signal, same length as the input.
     pub y: Vec<T>,
+    /// Final filter state, length `max(b.len(), a.len()) - 1`. Pass it back as `zi` to
+    /// continue with the next chunk of the signal.
     pub zi: Vec<T>,
 }
 
@@ -138,6 +141,7 @@ pub struct LFilterState<T> {
 /// Obtain via [`LFilterBuilder::new`], optionally set initial conditions
 /// with [`.zi()`][LFilterBuilder::zi], then call
 /// [`.filter()`][LFilterBuilder::filter] to run the filter.
+#[derive(Debug, Copy, Clone)]
 pub struct LFilterBuilder<'a, T> {
     /// Numerator (FIR part) coefficients `[b0, b1, …, bP]`.
     pub b: &'a [T],
@@ -168,59 +172,36 @@ impl<'a, T: Filtering> LFilterBuilder<'a, T> {
     }
 }
 
-/// Apply an IIR filter to a signal with given initial conditions, returning
-/// the filtered output and the final filter state.
+/// One pass of a transposed direct form II filter over `samples`, in place.
 ///
-/// Implements the Direct Form II transposed difference equation:
-///
-/// ```text
-/// y[n] = b[0]*x[n] + z[0][n]
-/// z[k][n+1] = b[k+1]*x[n] - a[k+1]*y[n] + z[k+1][n]   for k in 0..m-1
-/// z[m-1][n+1] = b[m]*x[n] - a[m]*y[n]
-/// ```
-///
-/// where `m = max(b.len(), a.len()) - 1` is the filter order.
-///
-/// # Arguments
-///
-/// - `b` — numerator coefficients, length ≥ 1.
-/// - `a` — denominator coefficients, length ≥ 1.  `a[0]` is the leading
-///   term; all coefficients are normalised by `a[0]` internally so you do
-///   not need to normalise beforehand.
-/// - `x` — input signal.  An empty slice is valid and produces an empty
-///   output with `zf` equal to the input `zi` (no samples processed).
-/// - `zi` — initial filter state, length must equal `max(b.len(), a.len()) - 1`.
-///   Obtain a steady-state value from [`lfilter_zi`] and scale by `x[0]`:
-///   `let zi: Vec<f64> = lfilter_zi(b, a)?.iter().map(|&z| z * x[0]).collect();`
+/// `b` and `a` are normalized and have `z.len() + 1` coefficients; the order is at least 1.
+fn df2t_pass<'a>(b: &[f64], a: &[f64], z: &mut [f64], samples: impl Iterator<Item = &'a mut f64>) {
+    let m = z.len();
+    assert!(m >= 1 && b.len() == m + 1 && a.len() == m + 1);
+    let b0 = b[0];
+    let (b_mid, a_mid) = (&b[1..m], &a[1..m]);
+    let (b_last, a_last) = (b[m], a[m]);
+    for v in samples {
+        let x = *v;
+        let y = fmla(b0, x, z[0]);
+        for j in 0..m - 1 {
+            // feed-forward first, so that only one multiply-add waits for `y`
+            z[j] = fmla(-a_mid[j], y, fmla(b_mid[j], x, z[j + 1]));
+        }
+        z[m - 1] = fmla(-a_last, y, b_last * x);
+        *v = y;
+    }
+}
+
+/// One-direction filtering with initial conditions; see
+/// [`lfilter_with_zi`](crate::lfilter_with_zi).
 pub(crate) fn lfilter_with_zi_impl<T: FilterSample>(
     x: &[T],
     options: LFilterBuilder<'_, T>,
 ) -> Result<LFilterState<T>, FiltfiltError> {
-    let a = options.a;
-    let b = options.b;
-    let zi = options.zi;
-    // 1. b and a must be non-empty
-    if b.is_empty() {
-        return Err(FiltfiltError::EmptyNumerator);
-    }
-    if a.is_empty() {
-        return Err(FiltfiltError::EmptyDenominator);
-    }
-
-    // 2. a[0] must be finite and non-zero — it's the divisor for everything
-    if a[0] == T::zero() || !a[0].is_finite() {
-        return Err(FiltfiltError::DenominatorLeadingZero);
-    }
-
-    // 3. all coefficients must be finite — NaN/inf propagates silently otherwise
-    if !b.iter().chain(a.iter()).all(|v| v.is_finite()) {
-        return Err(FiltfiltError::NonFiniteCoefficients);
-    }
-    let n = x.len();
-    let m = b.len().max(a.len()) - 1;
-    let mut y = vec![T::zero(); n];
-    // Validate or default zi
-    let mut z: Vec<T> = match zi {
+    let (b, a) = normalize(options.b, options.a)?;
+    let m = b.len() - 1;
+    let mut z: Vec<f64> = match options.zi {
         Some(zi) => {
             if zi.len() != m {
                 return Err(FiltfiltError::ZiLengthMismatch {
@@ -228,104 +209,89 @@ pub(crate) fn lfilter_with_zi_impl<T: FilterSample>(
                     got: zi.len(),
                 });
             }
-            zi.to_vec()
+            zi.iter().map(|&v| v.to_f64()).collect()
         }
-        None => vec![T::zero(); m],
+        None => vec![0.0; m],
     };
-    z.resize(m.max(1), T::zero()); // ensure at least 1 element to avoid index panic
 
-    let a0 = a[0];
-
-    let mut b_full = vec![T::zero(); m + 1];
-    let mut a_full = vec![T::zero(); m + 1];
-
-    let rcp_a0 = T::one() / a0;
-
-    for (&v, v_dst) in b.iter().zip(b_full.iter_mut()) {
-        *v_dst = v * rcp_a0;
-    }
-    for (&v, v_dst) in a.iter().zip(a_full.iter_mut()) {
-        *v_dst = v * rcp_a0;
-    }
-
-    for (&xi, yi) in x.iter().zip(y.iter_mut()) {
-        *yi = fmla(b_full[0], xi, z[0]);
-        for ((j, &b_full), &a_full) in (0..m.saturating_sub(1))
-            .zip(b_full[1..].iter())
-            .zip(a_full[1..].iter())
-        {
-            z[j] = fmla(b_full, xi, fmla(-a_full, *yi, z[j + 1]));
+    let mut y: Vec<f64> = x.iter().map(|&v| v.to_f64()).collect();
+    if m == 0 {
+        // A pure gain has no state.
+        for v in y.iter_mut() {
+            *v *= b[0];
         }
-        if m > 0 {
-            z[m - 1] = fmla(b_full[m], xi, -a_full[m] * *yi);
-        }
+    } else {
+        df2t_pass(&b, &a, &mut z, y.iter_mut());
     }
 
-    Ok(LFilterState { y, zi: z })
+    Ok(LFilterState {
+        y: T::from_f64_vec(y),
+        zi: T::from_f64_vec(z),
+    })
 }
 
-pub(crate) fn filtfilt_impl<T: FilterSample + Filtering>(
+/// Forward-backward filtering with `(b, a)` coefficients; see [`filtfilt`](crate::filtfilt).
+pub(crate) fn filtfilt_impl<T: FilterSample>(
     b: &[T],
     a: &[T],
     x: &[T],
     filter_padding: FilterPadding,
-) -> Result<Vec<T>, FiltfiltError>
-where
-    f64: AsPrimitive<T>,
-{
-    if b.is_empty() {
-        return Err(FiltfiltError::EmptyNumerator);
-    }
-    if a.is_empty() {
-        return Err(FiltfiltError::EmptyDenominator);
-    }
-    if a[0] == T::zero() || !a[0].is_finite() {
-        return Err(FiltfiltError::DenominatorLeadingZero);
-    }
-    if !b.iter().all(|v| v.is_finite()) || !a.iter().all(|v| v.is_finite()) {
-        return Err(FiltfiltError::NonFiniteCoefficients);
-    }
+) -> Result<Vec<T>, FiltfiltError> {
+    let (b, a) = normalize(b, a)?;
     if x.is_empty() {
         return Err(FiltfiltError::EmptySignal);
     }
+    // SciPy: padlen = 3 * max(len(a), len(b)), and len(x) must be greater.
+    let pad = 3 * b.len();
+    if x.len() <= pad {
+        return Err(FiltfiltError::SignalTooShort {
+            signal_len: x.len(),
+            required: pad,
+        });
+    }
 
-    let mut a = std::borrow::Cow::Borrowed(a);
-    let mut b = std::borrow::Cow::Borrowed(b);
-    if (a[0] - T::one()).abs() > T::epsilon() {
-        let a0 = a[0];
-        let rcp_a0 = T::one() / a0;
-        b = std::borrow::Cow::Owned(b.iter().map(|&v| v * rcp_a0).collect::<Vec<_>>());
-        a = std::borrow::Cow::Owned(a.iter().map(|&v| v * rcp_a0).collect::<Vec<_>>());
-    };
+    let mut body: Vec<f64> = x.iter().map(|&v| v.to_f64()).collect();
 
-    let n = x.len();
-    let pad = 3 * (b.len().max(a.len()));
+    if b.len() <= 3 {
+        // Up to second order this is a single section: use the fast section kernel.
+        let c = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+        let section = [c(&b, 0), c(&b, 1), c(&b, 2), c(&a, 1), c(&a, 2)];
+        let plan = SosFiltFilt::from_normalized(vec![section], pad, filter_padding)?;
+        plan.filter_in_place(&mut body)?;
+        return Ok(T::from_f64_vec(body));
+    }
 
-    // Edge padding (reflect)
-    let padded = filter_padding.extend(x, pad);
+    // Initial conditions for a unit step, scaled by the first sample of each pass.
+    let zi = zi_normalized(&b, &a)?;
+    let mut edges = vec![0.0f64; 2 * pad];
+    let (head, tail) = edges.split_at_mut(pad);
+    filter_padding.edges(x, head, tail, 1);
 
-    // Initial conditions scaled to first sample
-    let zi_base = T::lfilter_zi(b.as_ref(), a.as_ref())?;
-    let zi: Vec<T> = zi_base.iter().map(|&z| z * padded[0]).collect();
+    // Forward over left padding, signal and right padding.
+    let x0 = head[0];
+    let mut z: Vec<f64> = zi.iter().map(|&v| v * x0).collect();
+    df2t_pass(
+        &b,
+        &a,
+        &mut z,
+        head.iter_mut()
+            .chain(body.iter_mut())
+            .chain(tail.iter_mut()),
+    );
 
-    // Forward pass
-    let LFilterState { y: forward, zi: _ } =
-        T::lfilter_with_zi(&padded, LFilterBuilder::new(b.as_ref(), a.as_ref()).zi(&zi))?;
+    // Backward over right padding and signal; the left padding is not needed any more.
+    let y0 = tail[pad - 1];
+    for (z, &zi) in z.iter_mut().zip(zi.iter()) {
+        *z = zi * y0;
+    }
+    df2t_pass(
+        &b,
+        &a,
+        &mut z,
+        tail.iter_mut().rev().chain(body.iter_mut().rev()),
+    );
 
-    // Reverse + backward pass
-    let rev: Vec<T> = forward.into_iter().rev().collect();
-    let zi_back: Vec<T> = zi_base.iter().map(|&z| z * rev[0]).collect();
-    let LFilterState { y: backward, zi: _ } = T::lfilter_with_zi(
-        &rev,
-        LFilterBuilder::new(b.as_ref(), a.as_ref()).zi(&zi_back),
-    )?;
-
-    // Trim padding and reverse
-    Ok(backward[pad..pad + n]
-        .iter()
-        .rev()
-        .copied()
-        .collect::<Vec<_>>())
+    Ok(T::from_f64_vec(body))
 }
 
 #[cfg(test)]

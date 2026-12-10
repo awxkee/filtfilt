@@ -26,13 +26,16 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::FilterPadding;
+use crate::filtfilt::lfilter_zi_f64;
 use crate::filtfilt_error::FiltfiltError;
 use crate::mla::fmla;
+use crate::plan::normalize_section;
 use crate::traits::{FilterSample, Filtering};
-use num_traits::AsPrimitive;
 
-#[derive(Debug, Copy, Clone)]
+/// One second-order section (biquad): `H(z) = (b0 + b1 z⁻¹ + b2 z⁻²) / (a0 + a1 z⁻¹ + a2 z⁻²)`.
+///
+/// A row of SciPy's `sos` array is `[b0, b1, b2, a0, a1, a2]`; see the `From<[T; 6]>` impl.
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct SosFilter<T> {
     pub b: [T; 3],
     pub a: [T; 3],
@@ -53,129 +56,194 @@ impl<T: Copy> From<[T; 6]> for SosFilter<T> {
     }
 }
 
-/// Compute the initial conditions for one biquad section (b, a already
-/// normalised so a[0] == 1).  Returns `[z0, z1]`.
+/// Steady-state initial conditions of a cascade for a unit step, one `[z0, z1]` per section,
+/// matching `scipy.signal.sosfilt_zi`.
 ///
-/// Solves `(I - companion(a).T) * zi = b[1:] - a[1:]*b[0]` using the
-/// explicit recurrence from scipy's `lfilter_zi`:
-///
-/// ```text
-/// zi[0] = (b[1] + b[2] - (a[1] + a[2])*b[0]) / (1 + a[1] + a[2])
-/// zi[1] = a[2]*zi[0] - (b[2] - a[2]*b[0])
-/// ```
-pub(crate) fn sosfilt_zi_impl<T: FilterSample + Filtering>(
+/// Each section's state is that of `lfilter_zi` for the section alone, scaled by the DC gain
+/// of all sections in front of it.
+pub(crate) fn sosfilt_zi_impl<T: FilterSample>(
     sos: &[SosFilter<T>],
 ) -> Result<Vec<[T; 2]>, FiltfiltError> {
     if sos.is_empty() {
-        return Err(FiltfiltError::EmptyNumerator);
+        return Err(FiltfiltError::EmptySections);
     }
-    let mut zi = vec![[T::zero(); 2]; sos.len()];
-    let mut scale = T::one();
+    let mut zi = Vec::with_capacity(sos.len());
+    let mut scale = 1.0f64;
 
-    for (dst, s) in zi.iter_mut().zip(sos.iter()) {
-        let [z0, z1] = T::lfilter_zi(&s.b, &s.a)?.try_into().unwrap();
-        *dst = [scale * z0, scale * z1];
-
+    for s in sos {
+        let [b0, b1, b2, a1, a2] = normalize_section(s)?;
+        let z = lfilter_zi_f64(&[b0, b1, b2], &[1.0, a1, a2])?;
+        zi.push([T::from_f64(scale * z[0]), T::from_f64(scale * z[1])]);
         // DC gain of this section: sum(b) / sum(a)
-        let sum_b = s.b[0] + s.b[1] + s.b[2];
-        let sum_a = s.a[0] + s.a[1] + s.a[2];
-        scale *= sum_b / sum_a;
+        // The same grouping as the pole check in `lfilter_zi`, so that a denominator that
+        // passed there is not zero here.
+        let den = 1.0 + (a1 + a2);
+        scale *= (b0 + b1 + b2) / den;
+        if !den.is_finite() || !scale.is_finite() {
+            return Err(FiltfiltError::NonFiniteCoefficients);
+        }
     }
 
     Ok(zi)
 }
 
-/// Run one biquad section (Direct Form II transposed) over `x` in place,
-/// using and updating `z[0..2]`.
-fn sosfilt_section_inplace<T: FilterSample>(b: &[T; 3], a: &[T; 3], x: &mut [T], z: &mut [T; 2]) {
-    let rcp_a0 = T::one() / a[0];
-    let b0 = b[0] * rcp_a0;
-    let b1 = b[1] * rcp_a0;
-    let b2 = b[2] * rcp_a0;
-    let a1 = a[1] * rcp_a0;
-    let a2 = a[2] * rcp_a0;
-
+/// Run one normalized biquad section (Direct Form II transposed) over `x` in place,
+/// using and updating `z`.
+fn sosfilt_section_inplace(s: &[f64; 5], x: &mut [f64], z: &mut [f64; 2]) {
+    let [b0, b1, b2, a1, a2] = *s;
+    let [mut z0, mut z1] = *z;
     for xi in x.iter_mut() {
         let x_in = *xi;
-        let y = fmla(b0, x_in, z[0]);
-        z[0] = fmla(b1, x_in, fmla(-a1, y, z[1]));
-        z[1] = fmla(b2, x_in, -a2 * y);
+        let y = fmla(b0, x_in, z0);
+        // The feed-forward terms do not wait for `y`: two multiply-adds per sample
+        // on the path from one output to the next.
+        z0 = fmla(-a1, y, fmla(b1, x_in, z1));
+        z1 = fmla(-a2, y, b2 * x_in);
         *xi = y;
     }
+    *z = [z0, z1];
 }
 
-/// Apply a digital filter forward and backward over a signal using
-/// second-order sections (SOS), matching scipy's `sosfiltfilt`.
+/// A cascade of second-order sections that filters in one direction and keeps its state
+/// between calls, for signals that arrive in chunks.
 ///
-/// The algorithm: for each `SosFilter` section run `filtfilt_impl` with that
-/// section's `(b, a)`. The output of each section feeds into the next.
-pub(crate) fn sosfiltfilt_impl<T: FilterSample + Filtering>(
-    sos: &[SosFilter<T>],
-    x: &[T],
-    padding: FilterPadding,
-) -> Result<Vec<T>, FiltfiltError>
-where
-    f64: AsPrimitive<T>,
-{
-    if sos.is_empty() {
-        return Err(FiltfiltError::EmptyNumerator);
-    }
-    if x.is_empty() {
-        return Err(FiltfiltError::EmptySignal);
-    }
-    for s in sos {
-        if s.a[0] == T::zero() || !s.a[0].is_finite() {
-            return Err(FiltfiltError::DenominatorLeadingZero);
+/// The state is held in `f64` whatever the sample type, so filtering a signal in pieces gives
+/// exactly the result of filtering it in one go, also for `f32` samples. ([`sosfilt_f32`]
+/// hands its state back in `f32` and rounds it at every chunk boundary.)
+///
+/// The arithmetic is that of [`sosfilt`], which matches `scipy.signal.sosfilt`.
+///
+/// ```
+/// use filtfilt::{SosFilt, SosFilter};
+///
+/// // scipy.signal.butter(2, 0.1, output="sos")
+/// let sos = [SosFilter::new(
+///     [0.020083365564211232, 0.040166731128422464, 0.020083365564211232],
+///     [1.0, -1.5610180758007182, 0.6413515380575631],
+/// )];
+/// let signal: Vec<f32> = (0..1000).map(|i| 128.0 + (i as f32 * 0.05).sin()).collect();
+///
+/// let mut whole = signal.clone();
+/// SosFilt::new(&sos)?.filter_f32_in_place(&mut whole);
+///
+/// let mut chunked = signal.clone();
+/// let mut filter = SosFilt::new(&sos)?;
+/// for chunk in chunked.chunks_mut(64) {
+///     filter.filter_f32_in_place(chunk);
+/// }
+/// assert_eq!(whole, chunked);
+/// # Ok::<(), filtfilt::FiltfiltError>(())
+/// ```
+///
+/// [`sosfilt`]: crate::sosfilt
+/// [`sosfilt_f32`]: crate::sosfilt_f32
+#[derive(Debug, Clone)]
+pub struct SosFilt {
+    sections: Vec<[f64; 5]>,
+    state: Vec<[f64; 2]>,
+}
+
+impl SosFilt {
+    /// Prepares the cascade `sos`, starting from rest (a state of all zeros).
+    ///
+    /// # Errors
+    /// [`EmptySections`](FiltfiltError::EmptySections),
+    /// [`DenominatorLeadingZero`](FiltfiltError::DenominatorLeadingZero) or
+    /// [`NonFiniteCoefficients`](FiltfiltError::NonFiniteCoefficients).
+    pub fn new(sos: &[SosFilter<f64>]) -> Result<Self, FiltfiltError> {
+        if sos.is_empty() {
+            return Err(FiltfiltError::EmptySections);
         }
-        if !s.b.iter().chain(s.a.iter()).all(|v| v.is_finite()) {
-            return Err(FiltfiltError::NonFiniteCoefficients);
+        let mut sections = Vec::with_capacity(sos.len());
+        for s in sos {
+            sections.push(normalize_section(s)?);
+        }
+        let state = vec![[0.0; 2]; sections.len()];
+        Ok(Self { sections, state })
+    }
+
+    /// Number of second-order sections.
+    pub fn sections(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// The current state, one `[z0, z1]` per section, as [`sosfilt`](crate::sosfilt) returns
+    /// it in `zf`.
+    pub fn state(&self) -> &[[f64; 2]] {
+        &self.state
+    }
+
+    /// Replaces the state.
+    ///
+    /// # Errors
+    /// [`ZiLengthMismatch`](FiltfiltError::ZiLengthMismatch) unless `state` has one entry per
+    /// section.
+    pub fn set_state(&mut self, state: &[[f64; 2]]) -> Result<(), FiltfiltError> {
+        if state.len() != self.state.len() {
+            return Err(FiltfiltError::ZiLengthMismatch {
+                expected: self.state.len(),
+                got: state.len(),
+            });
+        }
+        self.state.copy_from_slice(state);
+        Ok(())
+    }
+
+    /// Back to rest: a state of all zeros.
+    pub fn reset(&mut self) {
+        self.state.fill([0.0; 2]);
+    }
+
+    /// Sets the state the filter settles into for a constant input of `level`, so that a
+    /// signal starting near `level` causes no start-up transient. This is
+    /// [`sosfilt_zi`](crate::sosfilt_zi) scaled by `level`.
+    ///
+    /// # Errors
+    /// [`UnstableAtDc`](FiltfiltError::UnstableAtDc) when a section has a pole at `z = 1`, and
+    /// [`NonFiniteCoefficients`](FiltfiltError::NonFiniteCoefficients) when the coefficients
+    /// are too large to add up. The state is left as it was.
+    pub fn set_steady_state(&mut self, level: f64) -> Result<(), FiltfiltError> {
+        let mut state = Vec::with_capacity(self.sections.len());
+        let mut scale = level;
+        for &[b0, b1, b2, a1, a2] in &self.sections {
+            let z = lfilter_zi_f64(&[b0, b1, b2], &[1.0, a1, a2])?;
+            state.push([scale * z[0], scale * z[1]]);
+            let den = 1.0 + (a1 + a2);
+            scale *= (b0 + b1 + b2) / den;
+            if !den.is_finite() || !scale.is_finite() {
+                return Err(FiltfiltError::NonFiniteCoefficients);
+            }
+        }
+        self.state = state;
+        Ok(())
+    }
+
+    /// Filters the next chunk of the signal in place. An empty chunk changes nothing.
+    pub fn filter_in_place(&mut self, x: &mut [f64]) {
+        for (s, z) in self.sections.iter().zip(self.state.iter_mut()) {
+            sosfilt_section_inplace(s, x, z);
         }
     }
 
-    let n_sections = sos.len();
-
-    // Count trailing zeros in b[:,2] and a[:,2] to match scipy's ntaps formula
-    let trailing_b_zeros = sos.iter().filter(|s| s.b[2] == T::zero()).count();
-    let trailing_a_zeros = sos.iter().filter(|s| s.a[2] == T::zero()).count();
-    let ntaps = 2 * n_sections + 1 - trailing_b_zeros.min(trailing_a_zeros);
-    let edge = ntaps * 3;
-
-    if x.len() <= edge {
-        return Err(FiltfiltError::SignalTooShort {
-            signal_len: x.len(),
-            required: edge,
-        });
+    /// Filters the next chunk of an `f32` signal in place, without allocating. Samples are
+    /// widened to `f64`, filtered, and rounded once.
+    pub fn filter_f32_in_place(&mut self, x: &mut [f32]) {
+        let mut buf = [0.0f64; 256];
+        for chunk in x.chunks_mut(buf.len()) {
+            let buf = &mut buf[..chunk.len()];
+            for (dst, &v) in buf.iter_mut().zip(chunk.iter()) {
+                *dst = v as f64;
+            }
+            self.filter_in_place(buf);
+            for (dst, &v) in chunk.iter_mut().zip(buf.iter()) {
+                *dst = v as f32;
+            }
+        }
     }
-
-    // Pad signal
-    let mut ext = padding.extend(x, edge);
-
-    // sosfilt_zi: one [z0, z1] per section
-    let zi: Vec<[T; 2]> = T::sosfilt_zi(sos)?;
-
-    // ── forward pass ─────────────────────────────────────────────────────────
-    let x0 = ext[0];
-    let mut z_fwd: Vec<[T; 2]> = zi.iter().map(|&[z0, z1]| [z0 * x0, z1 * x0]).collect();
-
-    for (s, z) in sos.iter().zip(z_fwd.iter_mut()) {
-        sosfilt_section_inplace(&s.b, &s.a, &mut ext, z);
-    }
-
-    // ── backward pass ────────────────────────────────────────────────────────
-    let y0 = ext[ext.len() - 1];
-    let mut z_back: Vec<[T; 2]> = zi.iter().map(|&[z0, z1]| [z0 * y0, z1 * y0]).collect();
-
-    ext.reverse();
-    for (s, z) in sos.iter().zip(z_back.iter_mut()) {
-        sosfilt_section_inplace(&s.b, &s.a, &mut ext, z);
-    }
-    ext.reverse();
-
-    // Strip padding
-    Ok(ext[edge..ext.len() - edge].to_vec())
 }
 
 /// Output of a single-direction SOS filter pass.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SosFilterState<T> {
     /// Filtered signal, same length as input.
     pub y: Vec<T>,
@@ -189,6 +257,7 @@ pub struct SosFilterState<T> {
 /// Obtain via [`SosFilterBuilder::new`], optionally set per-section initial
 /// conditions with [`.zi()`][SosFilterBuilder::zi], then call
 /// [`.filter()`][SosFilterBuilder::filter] to run the filter.
+#[derive(Debug, Copy, Clone)]
 pub struct SosFilterBuilder<'a, T> {
     /// Second-order sections to apply in cascade order.
     pub sos: &'a [SosFilter<T>],
@@ -209,8 +278,8 @@ impl<'a, T: Filtering> SosFilterBuilder<'a, T> {
     ///
     /// `zi` must have length equal to `sos.len()`, with each element
     /// `[z0, z1]` being the two delay-line values for that section.
-    /// Use [`sosfilt_zi`] to compute the steady-state conditions for a
-    /// step response, then scale by `x[0]`:
+    /// Use [`sosfilt_zi`](crate::sosfilt_zi) to compute the steady-state conditions for a
+    /// step response, then scale by `x[0]`.
     pub fn zi(mut self, zi: &'a [[T; 2]]) -> Self {
         self.zi = Some(zi);
         self
@@ -228,46 +297,19 @@ impl<'a, T: Filtering> SosFilterBuilder<'a, T> {
 }
 
 /// Apply a cascade of second-order sections to a signal in one direction,
-/// matching `scipy.signal.sosfilt`.
-///
-/// Each section is a Direct Form II transposed biquad:
-///
-/// ```text
-/// y[n]     = b0*x[n] + z[0][n]
-/// z[0][n+1] = b1*x[n] - a1*y[n] + z[1][n]
-/// z[1][n+1] = b2*x[n] - a2*y[n]
-/// ```
-///
-/// Sections are applied in order; the output of section `k` is the input
-/// to section `k+1`.
-///
-/// # Arguments
-///
-/// - `sos` — second-order sections.
-/// - `x`   — input signal.
-/// - `zi`  — initial state, one `[z0, z1]` per section.  Pass `None` to
-///   start from all zeros.  Use [`sosfilt_zi`] scaled by `x[0]` to start
-///   from steady state.
-///
-pub(crate) fn sosfilt_impl<T: FilterSample + Filtering>(
+/// matching `scipy.signal.sosfilt`. See [`sosfilt`](crate::sosfilt).
+pub(crate) fn sosfilt_impl<T: FilterSample>(
     x: &[T],
     options: SosFilterBuilder<'_, T>,
 ) -> Result<SosFilterState<T>, FiltfiltError> {
     let sos = options.sos;
     let zi = options.zi;
     if sos.is_empty() {
-        return Err(FiltfiltError::EmptyNumerator);
+        return Err(FiltfiltError::EmptySections);
     }
-    if x.is_empty() {
-        return Err(FiltfiltError::EmptySignal);
-    }
+    let mut sections = Vec::with_capacity(sos.len());
     for s in sos {
-        if s.a[0] == T::zero() || !s.a[0].is_finite() {
-            return Err(FiltfiltError::DenominatorLeadingZero);
-        }
-        if !s.b.iter().chain(s.a.iter()).all(|v| v.is_finite()) {
-            return Err(FiltfiltError::NonFiniteCoefficients);
-        }
+        sections.push(normalize_section(s)?);
     }
     if let Some(zi) = zi
         && zi.len() != sos.len()
@@ -278,17 +320,184 @@ pub(crate) fn sosfilt_impl<T: FilterSample + Filtering>(
         });
     }
 
-    let mut buf = x.to_vec();
-    let mut zf: Vec<[T; 2]> = match zi {
-        Some(zi) => zi.to_vec(),
-        None => vec![[T::zero(), T::zero()]; sos.len()],
+    let mut buf: Vec<f64> = x.iter().map(|&v| v.to_f64()).collect();
+    let mut zf: Vec<[f64; 2]> = match zi {
+        Some(zi) => zi.iter().map(|z| z.map(|v| v.to_f64())).collect(),
+        None => vec![[0.0, 0.0]; sos.len()],
     };
 
-    for (s, z) in sos.iter().zip(zf.iter_mut()) {
-        sosfilt_section_inplace(&s.b, &s.a, &mut buf, z);
+    for (s, z) in sections.iter().zip(zf.iter_mut()) {
+        sosfilt_section_inplace(s, &mut buf, z);
     }
 
-    Ok(SosFilterState { y: buf, zf })
+    Ok(SosFilterState {
+        y: T::from_f64_vec(buf),
+        zf: zf.iter().map(|z| z.map(T::from_f64)).collect(),
+    })
+}
+
+#[cfg(test)]
+mod sosfilt_state_tests {
+    use super::*;
+    use crate::{SosFilterBuilder, sosfilt, sosfilt_f32, sosfilt_zi};
+
+    fn sections() -> Vec<SosFilter<f64>> {
+        vec![
+            SosFilter::new([0.02, 0.04, 0.02], [1.0, -1.56, 0.64]),
+            SosFilter::new([1.0, -1.2, 0.5], [2.0, -0.6, 0.4]),
+            SosFilter::new([0.5, 0.5, 0.0], [1.0, -0.3, 0.0]),
+        ]
+    }
+
+    fn signal(n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| 128.0 + (0.05 * i as f64).sin() + 0.2 * (1.7 * i as f64).cos())
+            .collect()
+    }
+
+    #[test]
+    fn equals_sosfilt_exactly() {
+        let sos = sections();
+        let x = signal(700);
+        let reference = sosfilt(&x, SosFilterBuilder::new(&sos)).unwrap();
+        let mut y = x.clone();
+        let mut f = SosFilt::new(&sos).unwrap();
+        assert_eq!(f.sections(), 3);
+        f.filter_in_place(&mut y);
+        assert_eq!(y, reference.y);
+        assert_eq!(f.state(), &reference.zf[..]);
+    }
+
+    #[test]
+    fn chunks_of_any_size_equal_one_call_for_both_sample_types() {
+        let sos = sections();
+        let x = signal(1500);
+        let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        let mut whole = x.clone();
+        SosFilt::new(&sos).unwrap().filter_in_place(&mut whole);
+        let mut whole32 = x32.clone();
+        SosFilt::new(&sos)
+            .unwrap()
+            .filter_f32_in_place(&mut whole32);
+        // The f32 result is the f64 result of the widened signal, rounded once.
+        let mut wide: Vec<f64> = x32.iter().map(|&v| v as f64).collect();
+        SosFilt::new(&sos).unwrap().filter_in_place(&mut wide);
+        assert!(whole32.iter().zip(&wide).all(|(&a, &b)| a == b as f32));
+
+        for size in [1, 7, 100, 255, 256, 257, 600] {
+            let mut y = x.clone();
+            let mut f = SosFilt::new(&sos).unwrap();
+            for chunk in y.chunks_mut(size) {
+                f.filter_in_place(chunk);
+            }
+            assert_eq!(y, whole, "f64, chunks of {size}");
+
+            let mut y32 = x32.clone();
+            let mut f = SosFilt::new(&sos).unwrap();
+            for chunk in y32.chunks_mut(size) {
+                f.filter_f32_in_place(chunk);
+                f.filter_f32_in_place(&mut []);
+            }
+            assert_eq!(y32, whole32, "f32, chunks of {size}");
+        }
+    }
+
+    #[test]
+    fn the_function_api_rounds_its_f32_state_by_a_few_steps_at_most() {
+        // `sosfilt_f32` rounds the state at every chunk boundary, which `SosFilt` avoids.
+        // This bounds the difference.
+        let sos32: Vec<SosFilter<f32>> = sections()
+            .iter()
+            .map(|s| SosFilter::new(s.b.map(|v| v as f32), s.a.map(|v| v as f32)))
+            .collect();
+        let x32: Vec<f32> = signal(2000).iter().map(|&v| v as f32).collect();
+        let whole = sosfilt_f32(&x32, SosFilterBuilder::new(&sos32)).unwrap();
+        let mut zf = vec![[0.0f32; 2]; sos32.len()];
+        let mut chunked = Vec::new();
+        for chunk in x32.chunks(100) {
+            let r = sosfilt_f32(chunk, SosFilterBuilder::new(&sos32).zi(&zf)).unwrap();
+            zf = r.zf;
+            chunked.extend(r.y);
+        }
+        let scale = whole.y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let worst = whole
+            .y
+            .iter()
+            .zip(&chunked)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst <= 8.0 * f32::EPSILON * scale, "{worst} of {scale}");
+    }
+
+    #[test]
+    fn steady_state_keeps_a_constant_and_matches_sosfilt_zi() {
+        let sos = sections();
+        let mut f = SosFilt::new(&sos).unwrap();
+        f.set_steady_state(3.0).unwrap();
+        let zi = sosfilt_zi(&sos).unwrap();
+        for (got, want) in f.state().iter().zip(&zi) {
+            assert!((got[0] - 3.0 * want[0]).abs() < 1e-13);
+            assert!((got[1] - 3.0 * want[1]).abs() < 1e-13);
+        }
+        let gain: f64 = sos
+            .iter()
+            .map(|s| s.b.iter().sum::<f64>() / s.a.iter().sum::<f64>())
+            .product();
+        let mut x = vec![3.0; 50];
+        f.filter_in_place(&mut x);
+        assert!(x.iter().all(|&v| (v - 3.0 * gain).abs() < 1e-12));
+        f.reset();
+        assert!(f.state().iter().all(|z| *z == [0.0, 0.0]));
+    }
+
+    #[test]
+    fn state_can_be_saved_and_restored() {
+        let sos = sections();
+        let x = signal(300);
+        let mut whole = x.clone();
+        SosFilt::new(&sos).unwrap().filter_in_place(&mut whole);
+
+        let mut first = x[..120].to_vec();
+        let mut f = SosFilt::new(&sos).unwrap();
+        f.filter_in_place(&mut first);
+        let saved = f.state().to_vec();
+
+        let mut g = SosFilt::new(&sos).unwrap();
+        g.set_state(&saved).unwrap();
+        let mut second = x[120..].to_vec();
+        g.filter_in_place(&mut second);
+        assert_eq!(second, whole[120..]);
+
+        assert!(matches!(
+            g.set_state(&saved[..2]),
+            Err(FiltfiltError::ZiLengthMismatch {
+                expected: 3,
+                got: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn construction_and_steady_state_errors() {
+        assert!(matches!(
+            SosFilt::new(&[]),
+            Err(FiltfiltError::EmptySections)
+        ));
+        let zero_a0 = [SosFilter::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
+        assert!(matches!(
+            SosFilt::new(&zero_a0),
+            Err(FiltfiltError::DenominatorLeadingZero)
+        ));
+        // a pole at z = 1 can be filtered with, but has no steady state
+        let integrator = [SosFilter::new([1.0, 0.0, 0.0], [1.0, -1.0, 0.0])];
+        let mut f = SosFilt::new(&integrator).unwrap();
+        f.set_state(&[[0.5, 0.25]]).unwrap();
+        assert!(matches!(
+            f.set_steady_state(1.0),
+            Err(FiltfiltError::UnstableAtDc)
+        ));
+        assert_eq!(f.state(), &[[0.5, 0.25]]);
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +801,7 @@ mod sosfilt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FilterPadding;
 
     // -----------------------------------------------------------------------
     // Tolerance
@@ -1183,7 +1393,7 @@ mod tests {
     #[test]
     fn test_error_empty_sos() {
         let err = f64::sosfiltfilt(&[], &x64(), FilterPadding::Odd);
-        assert!(matches!(err, Err(FiltfiltError::EmptyNumerator)));
+        assert!(matches!(err, Err(FiltfiltError::EmptySections)));
     }
 
     #[test]

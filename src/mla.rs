@@ -1,5 +1,5 @@
 /*
- * // Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved.
+ * // Copyright (c) Radzivon Bartoshyk 3/2026. All rights reserved.
  * //
  * // Redistribution and use in source and binary forms, with or without modification,
  * // are permitted provided that the following conditions are met:
@@ -26,37 +26,23 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use num_traits::MulAdd;
-use std::ops::{Add, Mul};
 
-#[cfg(any(
+/// True where a fused multiply-add is one instruction known at compile time: always on
+/// aarch64, and on x86 when the crate is built with the `fma` target feature.
+pub(crate) const STATIC_FMA: bool = cfg!(any(
+    target_arch = "aarch64",
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_feature = "fma"
-    ),
-    target_arch = "aarch64"
-))]
-#[inline(always)]
-pub(crate) fn fmla<T: Copy + Mul<T, Output = T> + Add<T, Output = T> + MulAdd<T, Output = T>>(
-    a: T,
-    b: T,
-    c: T,
-) -> T {
-    MulAdd::mul_add(a, b, c)
-}
+    )
+));
 
-#[cfg(not(any(
-    all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "fma"
-    ),
-    target_arch = "aarch64"
-)))]
+/// `a * b + c`, fused where that is a single instruction.
 #[inline(always)]
-pub(crate) fn fmla<T: Copy + Mul<T, Output = T> + Add<T, Output = T> + MulAdd<T, Output = T>>(
-    a: T,
-    b: T,
-    c: T,
-) -> T {
-    a * b + c
+pub(crate) fn fmla(a: f64, b: f64, c: f64) -> f64 {
+    if STATIC_FMA {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
 }
