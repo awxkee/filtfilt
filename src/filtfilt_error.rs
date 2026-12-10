@@ -27,16 +27,31 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#[derive(Debug)]
+/// Everything that can go wrong in this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FiltfiltError {
+    /// `b` has no coefficients.
     EmptyNumerator,
+    /// `a` has no coefficients.
     EmptyDenominator,
+    /// `a[0]` is zero or not finite.
     DenominatorLeadingZero,
+    /// A coefficient is NaN or infinite, becomes so when divided by `a[0]`, or the coefficients
+    /// are so large that their sums overflow.
     NonFiniteCoefficients,
+    /// The input signal has no samples.
     EmptySignal,
+    /// The signal must be longer than the padding, `signal_len > required`.
     SignalTooShort { signal_len: usize, required: usize },
+    /// A pole sits exactly at `z = 1`, so the steady-state initial conditions do not exist.
     UnstableAtDc,
+    /// The initial state has the wrong number of entries.
     ZiLengthMismatch { expected: usize, got: usize },
+    /// The list of second-order sections is empty.
+    EmptySections,
+    /// The output buffer does not have the length of the signal.
+    LengthMismatch { expected: usize, got: usize },
 }
 
 impl std::fmt::Display for FiltfiltError {
@@ -66,6 +81,15 @@ impl std::fmt::Display for FiltfiltError {
             FiltfiltError::UnstableAtDc => f.write_str("Unstable at DC"),
             FiltfiltError::ZiLengthMismatch { expected, got } => {
                 f.write_fmt(format_args!("Zi should be {expected}, but got {got}"))
+            }
+            FiltfiltError::EmptySections => {
+                write!(f, "at least one second-order section is required")
+            }
+            FiltfiltError::LengthMismatch { expected, got } => {
+                write!(
+                    f,
+                    "output buffer length should be {expected}, but got {got}"
+                )
             }
         }
     }

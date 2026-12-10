@@ -1,6 +1,6 @@
 [package]
 name = "filtfilt"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Zero-phase forward-backward IIR filtering filtfilt"
 readme = "./README.md"
@@ -9,14 +9,17 @@ authors = ["Radzivon Bartoshyk"]
 documentation = "https://github.com/awxkee/filtfilt"
 keywords = ["filtfilt", "filter", "dsp", "signal-processing", "iir"]
 categories = ["science", "algorithms"]
-homepage = "https://github.com/awxkee/filtfilt"
 repository = "https://github.com/awxkee/filtfilt.git"
-exclude = ["*.jpg", "./assets/*", "*.png"]
 rust-version = "1.89.0"
 include = ["/src/", "/README.md", "/LICENSE.md", "/LICENSE-APACHE.md"]
 
 [dependencies]
-num-traits = "0.2.19"
+# Filter design; enables conversions from its section and (b, a) types.
+impiir = { version = "0.2.0", optional = true }
+
+[features]
+# Accept filters designed with the `impiir` crate directly.
+impiir = ["dep:impiir"]
 
 [package.metadata.docs.rs]
 # To build locally:

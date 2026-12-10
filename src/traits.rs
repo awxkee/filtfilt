@@ -28,31 +28,54 @@
  */
 use crate::filtfilt::{lfilter_with_zi_impl, lfilter_zi_impl};
 use crate::filtfilt_error::FiltfiltError;
-use crate::sos::{sosfilt_impl, sosfilt_zi_impl, sosfiltfilt_impl};
+use crate::plan::SosFiltFilt;
+use crate::sos::{sosfilt_impl, sosfilt_zi_impl};
 use crate::{
     FilterPadding, LFilterBuilder, LFilterState, SosFilter, SosFilterBuilder, SosFilterState,
 };
-use num_traits::{Float, MulAdd};
-use std::fmt::Debug;
-use std::iter::Sum;
-use std::ops::{AddAssign, MulAssign};
 
-pub(crate) trait FilterSample:
-    Float
-    + 'static
-    + Copy
-    + for<'a> Sum<&'a Self>
-    + MulAdd<Self, Output = Self>
-    + AddAssign
-    + Debug
-    + MulAssign
-    + Default
-{
+/// A sample type of the public API. All arithmetic is done in `f64`; this is only how samples
+/// and coefficients get in and out.
+pub(crate) trait FilterSample: Copy + 'static {
+    fn to_f64(self) -> f64;
+    fn from_f64(v: f64) -> Self;
+    /// Converts a finished buffer; free for `f64`.
+    fn from_f64_vec(v: Vec<f64>) -> Vec<Self>;
 }
 
-impl FilterSample for f32 {}
-impl FilterSample for f64 {}
+impl FilterSample for f32 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
 
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+
+    fn from_f64_vec(v: Vec<f64>) -> Vec<Self> {
+        v.iter().map(|&v| v as f32).collect()
+    }
+}
+
+impl FilterSample for f64 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+
+    fn from_f64_vec(v: Vec<f64>) -> Vec<Self> {
+        v
+    }
+}
+
+/// The sample types this crate filters: `f32` and `f64`. Both are computed in `f64`.
 pub trait Filtering: Sized {
     fn lfilter_zi(b: &[Self], a: &[Self]) -> Result<Vec<Self>, FiltfiltError>;
     fn lfilter_with_zi(
@@ -92,7 +115,7 @@ impl Filtering for f32 {
         x: &[Self],
         padding: FilterPadding,
     ) -> Result<Vec<Self>, FiltfiltError> {
-        sosfiltfilt_impl(sos, x, padding)
+        SosFiltFilt::from_sections(sos, padding)?.filter_f32(x)
     }
 
     fn sosfilt(
@@ -124,7 +147,7 @@ impl Filtering for f64 {
         x: &[Self],
         padding: FilterPadding,
     ) -> Result<Vec<Self>, FiltfiltError> {
-        sosfiltfilt_impl(sos, x, padding)
+        SosFiltFilt::from_sections(sos, padding)?.filter(x)
     }
 
     fn sosfilt(

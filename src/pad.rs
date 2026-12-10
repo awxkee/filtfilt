@@ -26,9 +26,9 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use num_traits::AsPrimitive;
-use std::ops::{Mul, Neg, Sub};
+use crate::traits::FilterSample;
 
+/// How the signal is extended past its ends before filtering.
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug, Default)]
 pub enum FilterPadding {
     /// Odd (anti-symmetric) extension — the default.
@@ -61,58 +61,62 @@ pub enum FilterPadding {
 }
 
 impl FilterPadding {
-    pub(crate) fn extend<
-        T: Copy + Default + Neg<Output = T> + Mul<Output = T> + Sub<Output = T> + 'static,
-    >(
+    /// Writes the `pad` samples in front of `x` to `head` and the `pad` samples behind it to
+    /// `tail`, both in signal order, at every `stride`-th position (1 for a plain buffer, the
+    /// lane count for interleaved signals). `pad` is `head.len().div_ceil(stride)`.
+    ///
+    /// `x` must be longer than `pad`, so that every mirrored index exists.
+    pub(crate) fn edges<T: FilterSample>(
         self,
-        slice: &[T],
-        pad: usize,
-    ) -> Vec<T>
-    where
-        f64: AsPrimitive<T>,
-    {
-        if pad < 1 {
-            return slice.to_vec();
+        x: &[T],
+        head: &mut [f64],
+        tail: &mut [f64],
+        stride: usize,
+    ) {
+        let pad = head.len().div_ceil(stride);
+        let n = x.len();
+        assert!(n > pad && tail.len() == head.len());
+        if pad == 0 {
+            return;
         }
-        let total_length = 2 * pad + slice.len();
-        let mut padded_slice = vec![T::default(); total_length];
+        // head[i] mirrors x[pad - i], tail[i] mirrors x[n - 2 - i]
+        let left = x[1..=pad].iter().rev();
+        let right = x[n - 1 - pad..n - 1].iter().rev();
+        let head = head.iter_mut().step_by(stride);
+        let tail = tail.iter_mut().step_by(stride);
         match self {
             FilterPadding::Odd => {
-                let first = 2f64.as_() * slice[0];
-                let last = 2f64.as_() * slice[slice.len() - 1];
-                let start = &mut padded_slice[..pad];
-                for (i, dst) in start.iter_mut().enumerate() {
-                    let idx = (pad - i).min(slice.len() - 1);
-                    *dst = first - slice[idx];
+                let first = 2.0 * x[0].to_f64();
+                let last = 2.0 * x[n - 1].to_f64();
+                for (dst, &v) in head.zip(left) {
+                    *dst = first - v.to_f64();
                 }
-
-                let middle = &mut padded_slice[pad..pad + slice.len()];
-                middle.copy_from_slice(slice);
-
-                let end = &mut padded_slice[pad + slice.len()..];
-                for (i, dst) in end.iter_mut().enumerate() {
-                    let mirror_idx = (slice.len() as i64 - 2 - i as i64).max(0) as usize;
-                    *dst = last - slice[mirror_idx];
+                for (dst, &v) in tail.zip(right) {
+                    *dst = last - v.to_f64();
                 }
             }
             FilterPadding::Even => {
-                let start = &mut padded_slice[..pad];
-                for (i, dst) in start.iter_mut().enumerate() {
-                    let idx = (pad - i).min(slice.len() - 1);
-                    *dst = slice[idx];
+                for (dst, &v) in head.zip(left) {
+                    *dst = v.to_f64();
                 }
-
-                let middle = &mut padded_slice[pad..pad + slice.len()];
-                middle.copy_from_slice(slice);
-
-                let end = &mut padded_slice[pad + slice.len()..];
-                for (i, dst) in end.iter_mut().enumerate() {
-                    let mirror_idx = (slice.len() as i64 - 2 - i as i64).max(0) as usize;
-                    *dst = slice[mirror_idx];
+                for (dst, &v) in tail.zip(right) {
+                    *dst = v.to_f64();
                 }
             }
         }
-        padded_slice
+    }
+
+    /// The whole extended signal, the way SciPy's `odd_ext` / `even_ext` return it.
+    #[cfg(test)]
+    pub(crate) fn extend(self, x: &[f64], pad: usize) -> Vec<f64> {
+        let mut head = vec![0.0; pad];
+        let mut tail = vec![0.0; pad];
+        self.edges(x, &mut head, &mut tail, 1);
+        head.iter()
+            .chain(x.iter())
+            .chain(tail.iter())
+            .copied()
+            .collect()
     }
 }
 
@@ -148,28 +152,7 @@ mod tests {
 
     // Helper: apply odd_ext to a 1D slice
     fn odd_ext_1d(x: &[f64], n: usize) -> Vec<f64> {
-        let mut padded = vec![0.0f64; 2 * n + x.len()];
-        let first = x[0];
-        let last = x[x.len() - 1];
-        let two = first + first;
-
-        // Left
-        for (i, dst) in padded[..n].iter_mut().enumerate() {
-            let mirror_idx = (n - i).min(x.len() - 1);
-            *dst = two - x[mirror_idx]; // 2*first - x[mirror]
-        }
-
-        // Copy
-        padded[n..n + x.len()].copy_from_slice(x);
-
-        // Right
-        let two_last = last + last;
-        for (i, dst) in padded[n + x.len()..].iter_mut().enumerate() {
-            let mirror_idx = (x.len() - 1).saturating_sub(i + 1);
-            *dst = two_last - x[mirror_idx];
-        }
-
-        padded
+        FilterPadding::Odd.extend(x, n)
     }
 
     // ------------------------------------------------------------------
